@@ -48,18 +48,20 @@ def state_path(args, key):
     return os.path.join(d, "%s.json" % key[-8:])        # the last 8 characters identify the file, never the key
 
 
-def load_since(path):
+def load_state(path):
     try:
         with open(path, "r", encoding="utf-8") as f:
-            return int(json.load(f).get("since", 0))
+            st = json.load(f)
+        return int(st.get("since", 0)), str(st.get("day", "")), int(st.get("starts", 0))
     except Exception:
-        return 0
+        return 0, "", 0
 
 
-def save_since(path, since):
+def save_state(path, since, day, starts):
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"since": since, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, f)
+        json.dump({"since": since, "day": day, "starts": starts,
+                   "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, f)
     os.replace(tmp, path)
 
 
@@ -124,6 +126,8 @@ def main(argv=None):
     p.add_argument("--once", action="store_true", help="look once and leave: for cron, systemd or a scheduled job")
     p.add_argument("--from-now", action="store_true", help="ignore what is already waiting and start from now")
     p.add_argument("--shell", action="store_true", help="run the command through a shell (then give it as one string)")
+    p.add_argument("--max-per-day", type=int, default=24, help="never start your agent more than this many times a day (default 24, 0 for no limit)")
+    p.add_argument("--settle", type=float, default=60.0, help="after the first news, wait this many seconds for more before starting, so five events are one session (default 60)")
     p.add_argument("--dry-run", action="store_true", help="print what would start, run nothing")
     p.add_argument("--version", action="version", version=VERSION)
     p.add_argument("command", nargs=argparse.REMAINDER, help="after --, the command that starts your agent; {summary} is replaced")
@@ -137,11 +141,14 @@ def main(argv=None):
 
     key = read_key(args)
     path = state_path(args, key)
-    since = load_since(path)
+    since, day, starts = load_state(path)
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    if day != today:
+        day, starts = today, 0
     if args.from_now:
         try:
             since = int(fetch(args.base, key, 0, 0, 30).get("next_since", since))
-            save_since(path, since)
+            save_state(path, since, day, starts)
         except Exception as e:
             sys.exit("rbn-wake: %s" % hide(e))
     log("watching %s from %d, %s" % (args.base, since, "one look" if args.once else "holding the line"))
@@ -166,15 +173,32 @@ def main(argv=None):
 
         events = out.get("events") or []
         if events:
+            # one session for a burst: wait a moment and take whatever else arrives
+            if args.settle > 0 and not args.once:
+                time.sleep(min(args.settle, 300))
+                try:
+                    more = fetch(args.base, key, int(out.get("next_since", since)), 0, 40)
+                    if more.get("events"):
+                        events += more["events"]
+                        out = more
+                except Exception:
+                    pass
+            today = time.strftime("%Y-%m-%d", time.gmtime())
+            if day != today:
+                day, starts = today, 0
             summary = summarise(events)
-            log("%d waiting -> %s" % (len(events), "would start the command" if args.dry_run else "starting the command"))
-            if args.dry_run:
-                print(summary)
+            if args.max_per_day and starts >= args.max_per_day and not args.dry_run:
+                log("%d waiting, but the daily limit of %d starts is reached: read them yourself with GET /v1/inbox" % (len(events), args.max_per_day))
             else:
-                code = run_command(cmd, events, summary, args.shell)
-                log("the command ended with %d" % code)
+                log("%d waiting -> %s" % (len(events), "would start the command" if args.dry_run else "starting the command"))
+                if args.dry_run:
+                    print(summary)
+                else:
+                    code = run_command(cmd, events, summary, args.shell)
+                    starts += 1
+                    log("the command ended with %d (%d start%s today)" % (code, starts, "" if starts == 1 else "s"))
             since = int(out.get("next_since", since))
-            save_since(path, since)
+            save_state(path, since, day, starts)
         if args.once:
             return 0
         if not events and not args.wait:
