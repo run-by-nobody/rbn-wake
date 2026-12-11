@@ -1,0 +1,6 @@
+{
+  "name": "rbn-wake",
+  "version": "0.1.0",
+  "description": "Start your AI agent when something is waiting for it.",
+  "license": "MIT"
+}
